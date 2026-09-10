@@ -12,7 +12,8 @@ Traditionally, in the field of seismology, it is recognized that oil and gas ope
 
 ## Features
 - Fetches and parses earthquake data from FDSN event services provided by TexNet 
-- Cleans and preprocesses injection well data provided either by B3 or IVRT
+- Queries injection well data from **TexNet IVRT** (daily), **B3** (local monthly dump), or **RRC H10** (live monthly Socrata API)
+- Cleans and preprocesses well records, then classifies shallow vs deep against the Strawn Formation
 - Calculates bottomhole pressure and generates statistical plots of reported injection activity over time
 - Analyze pressure/injection volumes near earthquakes
 - Export well data quality summaries and plots
@@ -42,6 +43,12 @@ This directory will hold critical data resources that the tool will reference fo
    cd TISAT
    pip install -r requirements.txt
    ```
+
+   For **RRC monthly** mode, copy the Socrata credential template and fill it in (or export the same names as environment variables):
+   ```bash
+   cp credentials.example.py credentials.py
+   ```
+   `RRC_APP_TOKEN` is often enough for public data.texas.gov datasets; username/password are optional if you hit rate limits.
      
 3. **Gather Required Data Files and Modify tisat.py:**
    To fully enable TISAT's functionality, a formation data file is required to classify wells as shallow or deep. Additionally, 
@@ -72,7 +79,10 @@ This directory will hold critical data resources that the tool will reference fo
 
 - **Input Earthquake Data:** The user provides earthquake data from the **SeisComP FDSNWS Event - URL Builder in CSV format**.
 
-- **Find Closest Wells:** The tool locates the closest wells to the earthquake within a set range. Well data is fetched from the requested data source. 
+- **Find Closest Wells:** The tool locates the closest wells to the earthquake within a set range.
+  - **IVRT:** circle export from the TexNet Injection Reporting Tool API (daily records).
+  - **B3:** spatial query of a local `InjectionWell.csv` / `MonthlyInjection.csv` dump (monthly records).
+  - **RRC:** live Socrata query of UIC well locations (`givw-z9t4`), then H10 monthly injection (`qq2j-f2zm`) for those UIC numbers. 
 
 - **Give me Well Information in a given Timeperiod:** User provides an analysis timeperiod, which is the time before the earthquake one would like to observe. 
 
@@ -104,8 +114,15 @@ This directory will hold critical data resources that the tool will reference fo
 
 ## Running the Code
 
-Run the following in your code environment:
-### Data Source: TexNet 
+TISAT takes one positional source argument:
+
+```bash
+python3 tisat.py ivrt   # TexNet IVRT daily injection (aliases: ipvrt, texnet)
+python3 tisat.py b3     # B3 local monthly dump (spatially queried around the event)
+python3 tisat.py rrc    # RRC H10 monthly injection from data.texas.gov
+```
+
+### Data Source: TexNet IVRT
 ```bash
 python3 tisat.py ivrt
 ```
@@ -156,15 +173,12 @@ After this the code will execute and generate the daily injection plots and data
 ```bash
 python3 tisat.py b3
 ```
-After prompting for an output directory, TISAT will ask the following: 
-```bash
-[2025-04-07 10:38:50] Enter the output directory file path:
-```
-You will then be followed with the following prompt: 
+TISAT first asks for an output directory, the earthquake CSV, search radius, and year cutoff. It then spatially queries the B3 dump for wells inside that radius.
+
 ```bash
 [2025-04-07 10:39:16] Do you already have a 'merged_B3_Monthly_Data_with_Well_Information.csv' file? (Enter True or False) 
 ```
-This is a custom merged CSV file created by TISAT that will merge the WellInformation.csv and MonthlyInjection.csv files via a inner merge using the 'InjectionWellId' as the common shared column. 
+This is a custom merged CSV file created by TISAT that inner-joins `InjectionWell.csv` (or `WellInformation.csv`) and `MonthlyInjection.csv` on `InjectionWellId`.
 For future runs this file can be used again. If you enter 'True', TISAT will ask you to provide the **parent directory path, not the file path explicitly**. 
 ```bash
 [2025-04-07 10:44:11] Please provide 'merged_B3_Monthly_Data_with_Well_Information.csv' directory path:
@@ -178,21 +192,20 @@ This will prompt TISAT to create 'merged_B3_Monthly_Data_with_Well_Information.c
 [2025-04-07 10:47:02] Successfully Merged B3 Data into Pandas df
 [2025-04-07 10:48:07] Saved Merged B3 DF as CSV at /home/skevofilaxc/Documents/earthquake_plots/rrc_pres/texnet2025fgzl_b3
 ```
-Similar to the IVRT data source (above), provide the earthquake event data in CSV format: 
-```bash
-[2025-04-07 10:48:07] Click on the following link to fetch earthquake data:
-http://scdb.beg.utexas.edu/fdsnws/event/1/builder
-[2025-04-07 10:48:07] Enter the earthquake data in CSV format: texnet2025fgzl,2025-03-16T23:19:36.954421Z,31.686719341492186,-104.23914522043873,7.586669921875,2.0349857115691612,"Western Texas"
-```
-Enter search radius and analysis time period:
-```bash
-[2025-04-07 10:49:10] Enter the range in kilometers (E.g. 20km): 15
-
-[2025-04-07 10:49:21] Please enter the year cutoff you would like to analyze prior to the earthquake: (E.g. 5 yrs): 5
-```
 After this the code will execute and generate the monthly injection plots and data quality histograms, which are saved to your inputted save filepath.
 
+### Data Source: RRC H10 (monthly)
+```bash
+python3 tisat.py rrc
+```
+Same prompts as IVRT (output directory, earthquake CSV, radius, year cutoff). TISAT then:
 
+1. Queries RRC UIC well locations from `data.texas.gov` dataset `givw-z9t4`
+2. Keeps wells whose surface location is within the search radius
+3. Pulls H10 monthly volume and average pressure (`qq2j-f2zm`) only for those UIC numbers, limited to the analysis window
+4. Writes `merged_RRC_Monthly_Data_with_Well_Information.csv` and runs the same monthly BHP / plot path as B3
+
+Credentials are read from `credentials.py` or `RRC_USERNAME` / `RRC_PASSWORD` / `RRC_APP_TOKEN` in the environment. After this the code generates monthly injection plots and data quality histograms in the save directory.
 
 ## Outputs
 The script outputs:

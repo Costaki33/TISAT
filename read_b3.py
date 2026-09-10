@@ -76,40 +76,90 @@ def haversine_distance_series(lat1_series, lon1_series, lat2_series, lon2_series
     return distance
 
 
-def merge_b3_csvs(b3_data_directory, save_directory):
+def _read_csv_available_columns(file_path, wanted_cols, chunksize=None):
+    header = pd.read_csv(file_path, nrows=0).columns.tolist()
+    cols = [col for col in wanted_cols if col in header]
+    if not cols:
+        raise ValueError(f"{file_path} is missing expected columns. Available: {header}")
+    if chunksize:
+        return pd.read_csv(file_path, usecols=cols, low_memory=False, chunksize=chunksize)
+    return pd.read_csv(file_path, usecols=cols, low_memory=False)
+
+
+def merge_b3_csvs(b3_data_directory, save_directory, earthquake_lat=None, earthquake_lon=None, range_km=None):
     """
-    We are going to look inside the entire B3 data library (directory), and find the 'InjectionWell.csv' and
-    'MonthlyInjection.csv' files and merge them together based off of the 'InjectionWellId' column that they
-    share in common
-    :return: Cleaned B3 csv that has monthly injection data for a well with additional well information (lat, lon, etc.)
+    Look inside a B3 export directory for InjectionWell.csv (or WellInformation.csv)
+    and MonthlyInjection.csv, then inner-join on InjectionWellId.
+
+    If earthquake coordinates and range_km are provided, wells outside that radius
+    are dropped before the monthly join so statewide dumps are queried spatially.
     """
     print(
         f"[{datetime.datetime.now().replace(microsecond=0)}] Merging InjectionWell.csv and MonthlyInjection.csv via inner join for improved well information accessibility in TISAT data processing...")
     injection_well_df = None
+    monthly_injection_path = None
     # MeasuredDepthFt is the distance along the actual wellbore path (the actual amount of distance in the path)
     # TVD is just the true vertical depth of the pipeline, but if it curves, the TVD can be something but the MD
     # is the actual full distance the fluid has to travel before touching the subsurface
-    iw_cols_to_use = ['InjectionWellId', 'APINumber', 'SurfaceHoleLatitude', 'SurfaceHoleLongitude', 'MeasuredDepthFt',
-                      'PermittedWellDepthClassification']
-    monthly_injection_df = None
-    mi_cols_to_use = ['InjectionWellId', 'StartOfMonthDate', 'InjectedLiquidBBL', 'InjectedPSIG']
+    iw_cols_to_use = [
+        'InjectionWellId', 'APINumber', 'SurfaceHoleLatitude', 'SurfaceHoleLongitude',
+        'SurfaceH_1', 'SurfaceH_2', 'MeasuredDepthFt', 'MeasuredDe',
+        'PermittedWellDepthClassification', 'PermittedIntervalBottomFt',
+        'CompletedWellDepthClassification',
+    ]
+    mi_cols_to_use = ['InjectionWellId', 'StartOfMonthDate', 'StartOfMon', 'InjectedLiquidBBL', 'InjectedPSIG']
     files_in_b3_dir = os.listdir(b3_data_directory)
 
-    # Find the 'InjectionWell' and 'MonthlyInjection' CSVs and read them into Pandas DF's
     for file in files_in_b3_dir:
-        # print(f"File: {file}")
         file_path = os.path.join(b3_data_directory, file)
-        if file == "InjectionWell.csv":
-            # low_memory=False means scan the whole column before deciding the data type
-            # Setting it to true will make pandas read the file in chunks, inferring data types incrementally
-            injection_well_df = pd.read_csv(file_path, usecols=iw_cols_to_use, low_memory=False)
+        if file in ("InjectionWell.csv", "WellInformation.csv"):
+            injection_well_df = _read_csv_available_columns(file_path, iw_cols_to_use)
         elif file == "MonthlyInjection.csv":
-            monthly_injection_df = pd.read_csv(file_path, usecols=mi_cols_to_use, low_memory=False)
+            monthly_injection_path = file_path
         else:
             continue
 
+    if injection_well_df is None or monthly_injection_path is None:
+        raise FileNotFoundError(
+            f"Could not find InjectionWell.csv/WellInformation.csv and MonthlyInjection.csv in {b3_data_directory}"
+        )
+
+    if 'SurfaceHoleLatitude' not in injection_well_df.columns and 'SurfaceH_1' in injection_well_df.columns:
+        injection_well_df = injection_well_df.rename(columns={'SurfaceH_1': 'SurfaceHoleLatitude', 'SurfaceH_2': 'SurfaceHoleLongitude'})
+    if 'MeasuredDepthFt' not in injection_well_df.columns and 'MeasuredDe' in injection_well_df.columns:
+        injection_well_df = injection_well_df.rename(columns={'MeasuredDe': 'MeasuredDepthFt'})
+
+    if earthquake_lat is not None and earthquake_lon is not None and range_km is not None:
+        well_lat = pd.to_numeric(injection_well_df['SurfaceHoleLatitude'], errors='coerce')
+        well_lon = pd.to_numeric(injection_well_df['SurfaceHoleLongitude'], errors='coerce')
+        injection_well_df = injection_well_df.copy()
+        injection_well_df['Distance from Earthquake (km)'] = round(
+            haversine_distance_series(earthquake_lat, earthquake_lon, well_lat, well_lon), 2
+        )
+        before = len(injection_well_df)
+        injection_well_df = injection_well_df[
+            injection_well_df['Distance from Earthquake (km)'] <= range_km
+        ].copy()
+        print(
+            f"[{datetime.datetime.now().replace(microsecond=0)}] B3 spatial query kept {len(injection_well_df)}/{before} wells within {range_km} km."
+        )
+        if injection_well_df.empty:
+            raise ValueError(f"No B3 wells found within {range_km} km of the epicenter.")
+
+    well_ids = set(injection_well_df['InjectionWellId'].dropna().unique())
+    monthly_chunks = []
+    for chunk in _read_csv_available_columns(monthly_injection_path, mi_cols_to_use, chunksize=200_000):
+        monthly_chunks.append(chunk[chunk['InjectionWellId'].isin(well_ids)])
+    if not monthly_chunks:
+        raise ValueError("MonthlyInjection.csv did not yield any rows for the selected B3 wells.")
+    monthly_injection_df = pd.concat(monthly_chunks, ignore_index=True)
+    if monthly_injection_df.empty:
+        raise ValueError("No MonthlyInjection rows matched the B3 wells inside the search radius.")
+    if 'StartOfMonthDate' not in monthly_injection_df.columns and 'StartOfMon' in monthly_injection_df.columns:
+        monthly_injection_df = monthly_injection_df.rename(columns={'StartOfMon': 'StartOfMonthDate'})
+
     compiled_b3_data = pd.merge(injection_well_df, monthly_injection_df, on='InjectionWellId', how='inner')
-    print(f"[{datetime.datetime.now().replace(microsecond=0)}] Successfully Merged B3 Data into Pandas df")
+    print(f"[{datetime.datetime.now().replace(microsecond=0)}] Successfully Merged B3 Data into Pandas df ({len(compiled_b3_data)} rows)")
     compiled_b3_data_fp = os.path.join(save_directory, 'merged_B3_Monthly_Data_with_Well_Information.csv')
     compiled_b3_data.to_csv(compiled_b3_data_fp,
                             index=False)  # False index prevents pandas from writing DF index to CSV
@@ -117,9 +167,18 @@ def merge_b3_csvs(b3_data_directory, save_directory):
     return compiled_b3_data_fp
 
 
+def normalize_texas_api_series(api_series):
+    """Digits-only Texas API: drop dashes and a leading 42 state prefix when present."""
+    text = api_series.astype(str).str.strip()
+    text = text.str.replace("-", "", regex=False).str.replace(" ", "", regex=False)
+    text = text.str.replace(r"\.0$", "", regex=True)
+    has_state_prefix = text.str.startswith("42") & (text.str.len() > 8)
+    return text.mask(has_state_prefix, text.str[2:])
+
+
 def clean_csv(b3csv: csv, earthquake_information: dict, strawn_formation_info: str, range_km, year_cutoff):
     print(
-        f"[{datetime.datetime.now().replace(microsecond=0)}] Cleaning B3 CSV file to create a corrected Pandas df for plot generation...")
+        f"[{datetime.datetime.now().replace(microsecond=0)}] Cleaning monthly injection CSV to create a corrected Pandas df for plot generation...")
     b3df = pd.read_csv(b3csv)
     strawn_formation_data = pd.read_csv(strawn_formation_info, delimiter=',')
     earthquake_lat = earthquake_information['Latitude']
@@ -130,19 +189,23 @@ def clean_csv(b3csv: csv, earthquake_information: dict, strawn_formation_info: s
         well_lat = b3df['SurfaceHoleLatitude']
     elif 'SurfaceH_1' in b3df.columns:
         well_lat = b3df['SurfaceH_1']
+    else:
+        raise ValueError("Monthly well CSV is missing SurfaceHoleLatitude / SurfaceH_1.")
 
     if 'SurfaceHoleLongitude' in b3df.columns:
         well_lon = b3df['SurfaceHoleLongitude']
     elif 'SurfaceH_2' in b3df.columns:
         well_lon = b3df['SurfaceH_2']
+    else:
+        raise ValueError("Monthly well CSV is missing SurfaceHoleLongitude / SurfaceH_2.")
 
     # Add these new columns to your DataFrame
     b3df['Well_Latitude'] = well_lat
     b3df['Well_Longitude'] = well_lon
 
-    # Fix APINumber: Remove all "-" and first two characters to have matching values with IVRT
-    b3df['APINumber'] = b3df['APINumber'].str.replace("-", "")
-    b3df['APINumber'] = b3df['APINumber'].str[2:]
+    # Align API numbers with IVRT / tubing tables (drop dashes and Texas 42 prefix)
+    b3df['APINumber'] = normalize_texas_api_series(b3df['APINumber'])
+    b3df = b3df[b3df['APINumber'].notna() & b3df['APINumber'].ne('') & ~b3df['APINumber'].str.lower().eq('nan')].copy()
 
     distance = round(haversine_distance_series(earthquake_lat, earthquake_lon, well_lat, well_lon), 2)
     b3df['Distance from Earthquake (km)'] = distance
@@ -152,20 +215,44 @@ def clean_csv(b3csv: csv, earthquake_information: dict, strawn_formation_info: s
 
     # Rename if existing 'MeasuredDe' to 'MeasuredDepthFt'
     if 'MeasuredDe' in b3df.columns: b3df.rename(columns={"MeasuredDe": "MeasuredDepthFt"}, inplace=True)
+    if 'MeasuredDepthFt' not in b3df.columns:
+        b3df['MeasuredDepthFt'] = np.nan
+    if 'PermittedIntervalBottomFt' in b3df.columns:
+        bottom_ft = pd.to_numeric(b3df['PermittedIntervalBottomFt'], errors='coerce')
+        measured = pd.to_numeric(b3df['MeasuredDepthFt'], errors='coerce')
+        b3df['MeasuredDepthFt'] = measured.fillna(bottom_ft)
+        missing_or_zero = b3df['MeasuredDepthFt'].isna() | (b3df['MeasuredDepthFt'] == 0)
+        b3df.loc[missing_or_zero & bottom_ft.gt(0), 'MeasuredDepthFt'] = bottom_ft[missing_or_zero & bottom_ft.gt(0)]
+
+    if 'PermittedWellDepthClassification' not in b3df.columns:
+        b3df['PermittedWellDepthClassification'] = np.nan
+    if 'CompletedWellDepthClassification' in b3df.columns:
+        b3df['PermittedWellDepthClassification'] = b3df['PermittedWellDepthClassification'].fillna(
+            b3df['CompletedWellDepthClassification']
+        )
 
     # Fix Date: Convert provided date information into datetime for plotting
     if 'StartOfMonthDate' in b3df.columns:
         b3df['StartOfMonthDate'] = pd.to_datetime(b3df['StartOfMonthDate']).dt.normalize()
     elif 'StartOfMon' in b3df.columns:
-        b3df['StartOfMon'] = pd.to_datetime(b3df['StartOfMon']).dt.normalize()
+        b3df['StartOfMonthDate'] = pd.to_datetime(b3df['StartOfMon']).dt.normalize()
+    else:
+        raise ValueError("Monthly injection CSV is missing StartOfMonthDate / StartOfMon.")
 
-    # Now we remove all the rows who's StartOfMonthDate falls within the cutoff time  (eq_time + 180 days)
+    # Keep records from the lookback window through 180 days after the origin
     earthquake_time = earthquake_information['Origin Date']
     earthquake_time = datetime.datetime.strptime(earthquake_time, '%Y-%m-%d')
+    cutoff_before_earthquake = earthquake_time - datetime.timedelta(days=365 * int(year_cutoff))
     buffer_post_earthquake_time = (earthquake_time + datetime.timedelta(days=180))
 
-    b3df = b3df[b3df['StartOfMonthDate'] <= buffer_post_earthquake_time]
-    # print("\nLatest date in df after filtering:", b3df['StartOfMonthDate'].max())
+    b3df = b3df[
+        (b3df['StartOfMonthDate'] >= cutoff_before_earthquake) &
+        (b3df['StartOfMonthDate'] <= buffer_post_earthquake_time)
+    ]
+    print(
+        f"[{datetime.datetime.now().replace(microsecond=0)}] Monthly records after time window "
+        f"{cutoff_before_earthquake.date()} to {buffer_post_earthquake_time.date()}: {len(b3df)}"
+    )
 
     well_types_map = {}
     for index, row in b3df.iterrows():
@@ -179,7 +266,7 @@ def clean_csv(b3csv: csv, earthquake_information: dict, strawn_formation_info: s
 
     depth_classification_map = {}
     for api_number, group in b3df.groupby('APINumber'):
-        classifications = group['PermittedWellDepthClassification'].dropna().unique()
+        classifications = [str(c) for c in group['PermittedWellDepthClassification'].dropna().unique()]
         if len(classifications) == 0:
             # If all entries are blank, use the value from 'Well Type'
             calculated_classification = 'deep' if group['Well Type'].iloc[0] == 1 else 'shallow'

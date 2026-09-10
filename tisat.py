@@ -11,12 +11,11 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from collections import defaultdict
 from matplotlib.lines import Line2D
-from sympy.codegen.ast import continue_
-from sympy.physics.units import millisecond
 
 from friction_loss_calc import friction_loss
 from individual_plots import gather_well_data
 from pandas.errors import SettingWithCopyWarning
+from rrc_query import closest_rrc_wells_to_earthquake
 from subplot_dirs import create_indiv_subplot_dirs
 from well_data_query import closest_wells_to_earthquake
 from read_b3 import clean_csv, b3_data_quality_histogram, calculate_b3_total_bh_pressure, plot_b3_bhp, plot_b3_ijv, \
@@ -1453,111 +1452,146 @@ def create_well_histogram_per_api(cleaned_well_data_df, range_km, earthquake_inf
     return histograms
 
 
-if len(sys.argv) > 1:
-    if sys.argv[1] == 'b3':
-        """
-        B3 CODE 
-        """
-        # Prompt user to input the output directory file path
-        output_dir = input(f"[{datetime.datetime.now().replace(microsecond=0)}] Enter the output directory file path: ")
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir)
+def prompt_output_dir():
+    output_dir = input(
+        f"[{datetime.datetime.now().replace(microsecond=0)}] Please enter a file path you would like to store all injection well information under: "
+    )
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+    return output_dir
 
-        # B3 Data Input
+
+def prompt_earthquake_info():
+    print(f"\n[{datetime.datetime.now().replace(microsecond=0)}] Click on the following link to fetch earthquake data:")
+    earthquake_info_url = "http://scdb.beg.utexas.edu/fdsnws/event/1/builder"
+    print(earthquake_info_url)
+    webbrowser.open(earthquake_info_url)
+    csv_data = input(
+        f"[{datetime.datetime.now().replace(microsecond=0)}] Please enter the selected earthquake in CSV format: "
+    )
+    earthquake_info = get_earthquake_info_from_csv(csv_data)
+    print(f"\n[{datetime.datetime.now().replace(microsecond=0)}] Information about {earthquake_info['Event ID']}:")
+    for key, value in earthquake_info.items():
+        print(f"{key}: {value}")
+    print("\n")
+    return earthquake_info
+
+
+def prompt_range_and_cutoff():
+    range_km = float(input(
+        f"[{datetime.datetime.now().replace(microsecond=0)}] Please enter your search radius in kilometers (E.g. 20km): "
+    ))
+    year_cutoff = int(input(
+        f"\n[{datetime.datetime.now().replace(microsecond=0)}] Please enter the year cutoff you would like to analyze prior to "
+        "the earthquake: (E.g. 5 yrs): "
+    ))
+    return range_km, year_cutoff
+
+
+def run_monthly_source_pipeline(merged_csv_path, earthquake_info, output_dir, range_km, year_cutoff, source_name):
+    """Shared BHP + plotting path for monthly sources (B3 local dump and RRC H10)."""
+    monthly_df = clean_csv(
+        b3csv=merged_csv_path,
+        earthquake_information=earthquake_info,
+        strawn_formation_info=STRAWN_FORMATION_DATA_FILE_PATH,
+        range_km=range_km,
+        year_cutoff=year_cutoff,
+    )
+    if monthly_df is None or monthly_df.empty:
+        print(
+            f"[{datetime.datetime.now().replace(microsecond=0)}] ERROR: No {source_name} injection records remain after radius/time filtering. Exiting..."
+        )
+        quit()
+
+    prepared_df = calculate_b3_total_bh_pressure(cleaned_b3df=monthly_df)
+    output_file_path = os.path.join(output_dir, f"{source_name}_cleaned.csv")
+    prepared_df.to_csv(output_file_path, index=False)
+    print(
+        f"[{datetime.datetime.now().replace(microsecond=0)}] Saved {source_name} dataframe with calculated BHP to CSV file format. CSV saved at: {output_file_path}"
+    )
+    b3_data_quality_histogram(prepared_df, range_km, earthquake_info, output_dir)
+    plot_b3_bhp(prepared_df, earthquake_info, output_dir, range_km)
+    plot_b3_ijv(prepared_df, earthquake_info, output_dir, range_km)
+    plot_b3_pressure(prepared_df, earthquake_info, output_dir, range_km)
+    create_indiv_subplot_dirs(base_dir=output_dir)
+    gather_well_data(base_path=output_dir, csv_file=output_file_path, earthquake_info=earthquake_info)
+    print(
+        f"\n[{datetime.datetime.now().replace(microsecond=0)}] Successfully generated Injection Analysis plots for {source_name} data. Exiting..."
+    )
+
+
+if len(sys.argv) > 1:
+    source_arg = sys.argv[1].lower()
+    if source_arg == 'b3':
+        """
+        B3 CODE
+        """
+        output_dir = prompt_output_dir()
+        earthquake_info = prompt_earthquake_info()
+        range_km, year_cutoff = prompt_range_and_cutoff()
+
         while True:
-            does_merged_b3_data_exist = input(f"[{datetime.datetime.now().replace(microsecond=0)}] Do you already have a 'merged_B3_Monthly_Data_with_Well_Information.csv' file? (Enter True or False) ").lower()
+            does_merged_b3_data_exist = input(
+                f"[{datetime.datetime.now().replace(microsecond=0)}] Do you already have a 'merged_B3_Monthly_Data_with_Well_Information.csv' file? (Enter True or False) "
+            ).lower()
             if does_merged_b3_data_exist == "true":
-                b3csv_directorypath = input(f"[{datetime.datetime.now().replace(microsecond=0)}] Please provide 'merged_B3_Monthly_Data_with_Well_Information.csv' directory path: ")
+                b3csv_directorypath = input(
+                    f"[{datetime.datetime.now().replace(microsecond=0)}] Please provide 'merged_B3_Monthly_Data_with_Well_Information.csv' directory path: "
+                )
                 b3csv_filepath = os.path.join(b3csv_directorypath, 'merged_B3_Monthly_Data_with_Well_Information.csv')
                 break
             elif does_merged_b3_data_exist == "false":
-                b3_data_directory = input(f"[{datetime.datetime.now().replace(microsecond=0)}] Please provide B3 data folder filepath: ")
-                b3csv_filepath = merge_b3_csvs(b3_data_directory, output_dir)
+                b3_data_directory = input(
+                    f"[{datetime.datetime.now().replace(microsecond=0)}] Please provide B3 data folder filepath: "
+                )
+                b3csv_filepath = merge_b3_csvs(
+                    b3_data_directory,
+                    output_dir,
+                    earthquake_lat=earthquake_info['Latitude'],
+                    earthquake_lon=earthquake_info['Longitude'],
+                    range_km=range_km,
+                )
                 break
             else:
                 print(f"[{datetime.datetime.now().replace(microsecond=0)}] Invalid Input. Please enter 'true' or 'false'. ")
 
-
-        # Earthquake Info in CSV format
-        print(f"\n[{datetime.datetime.now().replace(microsecond=0)}] Click on the following link to fetch earthquake data:")
-        earthquake_info_url = "http://scdb.beg.utexas.edu/fdsnws/event/1/builder"
-        print(earthquake_info_url)
-
-        webbrowser.open(earthquake_info_url)
-        csv_data = input(f"[{datetime.datetime.now().replace(microsecond=0)}] Enter the earthquake data in CSV format: ")
-
-        earthquake_info = get_earthquake_info_from_csv(csv_data)
-
-        print(f"\n[{datetime.datetime.now().replace(microsecond=0)}] Information about the current earthquake:")
-        for key, value in earthquake_info.items():
-            print(f"{key}, {value}")
-        print("\n")
-        earthquake_latitude = earthquake_info['Latitude']
-        earthquake_latitude = earthquake_info['Latitude']
-        earthquake_longitude = earthquake_info['Longitude']
-        earthquake_origin_date = earthquake_info['Origin Date']
-
-
-        # User-provided values for range_km
-        range_km = float(input(f"[{datetime.datetime.now().replace(microsecond=0)}] Enter the range in kilometers (E.g. 20km): "))
-        year_cutoff = int(input(
-            f"\n[{datetime.datetime.now().replace(microsecond=0)}] Please enter the year cutoff you would like to analyze prior to "
-            "the earthquake: (E.g. 5 yrs): "))
-
-        b3df = clean_csv(b3csv=b3csv_filepath, earthquake_information=earthquake_info,
-                         strawn_formation_info=STRAWN_FORMATION_DATA_FILE_PATH, range_km=range_km, year_cutoff=year_cutoff)
-        prepared_b3df = calculate_b3_total_bh_pressure(cleaned_b3df=b3df)
-
-        output_file_path = os.path.join(output_dir, "b3_cleaned.csv")
-        prepared_b3df.to_csv(output_file_path, index=False)
-        print(f"[{datetime.datetime.now().replace(microsecond=0)}] Saved B3 dataframe with calculated BHP to CSV file format. CSV saved at: {output_file_path}")
-        b3_data_quality_histogram(prepared_b3df, range_km, earthquake_info, output_dir)
-        plot_b3_bhp(prepared_b3df, earthquake_info, output_dir, range_km)
-        plot_b3_ijv(prepared_b3df, earthquake_info, output_dir, range_km)
-        plot_b3_pressure(prepared_b3df, earthquake_info, output_dir, range_km)
-        create_indiv_subplot_dirs(base_dir=output_dir)
-        gather_well_data(base_path=output_dir, csv_file=output_file_path, earthquake_info=earthquake_info)
-
-        print(f"\n[{datetime.datetime.now().replace(microsecond=0)}] Successfully generated Injection Analysis plots for B3 data. Exiting...")
+        run_monthly_source_pipeline(
+            b3csv_filepath, earthquake_info, output_dir, range_km, year_cutoff, source_name="b3"
+        )
         quit()
 
-    elif sys.argv[1] == 'ivrt':
+    elif source_arg == 'rrc':
+        """
+        RRC H10 monthly injection from data.texas.gov (Socrata)
+        """
+        output_dir = prompt_output_dir()
+        earthquake_info = prompt_earthquake_info()
+        range_km, year_cutoff = prompt_range_and_cutoff()
+
+        rrc_csv_filepath = closest_rrc_wells_to_earthquake(
+            earthquake_info=earthquake_info,
+            range_km=range_km,
+            year_cutoff=year_cutoff,
+            output_dir=output_dir,
+        )
+        if rrc_csv_filepath is None:
+            quit()
+
+        run_monthly_source_pipeline(
+            rrc_csv_filepath, earthquake_info, output_dir, range_km, year_cutoff, source_name="rrc"
+        )
+        quit()
+
+    elif source_arg in ('ivrt', 'ipvrt', 'texnet'):
         """
         CATALOG CODE
         """
-        # Prompt user to input the output directory file path
-        output_dir = input(
-            f"[{datetime.datetime.now().replace(microsecond=0)}] Please enter an file path you would like to store all injection well information under: ")
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir)
-
-        print(
-            f"\n[{datetime.datetime.now().replace(microsecond=0)}] Click on the following link to fetch earthquake data:\n")
-        earthquake_info_url = "http://scdb.beg.utexas.edu/fdsnws/event/1/builder"
-        print(earthquake_info_url)
-
-        webbrowser.open(earthquake_info_url)
-        csv_data = input(
-            f"\n[{datetime.datetime.now().replace(microsecond=0)}] Please enter the selected earthquake in CSV format: ")
-
-        earthquake_info = get_earthquake_info_from_csv(csv_data)
-
-        print(
-            f"\n[{datetime.datetime.now().replace(microsecond=0)}] Information about {earthquake_info['Event ID']}:")
-        for key, value in earthquake_info.items():
-            print(f"{key}: {value}")  # 4 spaces are there for printing intention
-        print("\n")
-
+        output_dir = prompt_output_dir()
+        earthquake_info = prompt_earthquake_info()
+        range_km, year_cutoff = prompt_range_and_cutoff()
         earthquake_latitude = earthquake_info['Latitude']
         earthquake_longitude = earthquake_info['Longitude']
         earthquake_origin_date = earthquake_info['Origin Date']
-
-        # User-provided values for range_km
-        range_km = float(input(
-            f"[{datetime.datetime.now().replace(microsecond=0)}] Please enter your search radius in kilometers (E.g. 20km): "))
-        year_cutoff = int(input(
-            f"\n[{datetime.datetime.now().replace(microsecond=0)}] Please enter the year cutoff you would like to analyze prior to "
-            "the earthquake: (E.g. 5 yrs): "))
         closest_well_data_df = closest_wells_to_earthquake(center_lat=earthquake_latitude,
                                                            center_lon=earthquake_longitude,
                                                            radius_km=range_km)
@@ -1608,6 +1642,6 @@ if len(sys.argv) > 1:
         plot_calculated_bottomhole_pressure_moving_avg(calculated_bottomhole_pressure_data, distance_data, earthquake_info, output_dir,
                                                        range_km, finalized_df, shallow_colormap, deep_colormap)
     else:
-        print("Invalid input. Please enter 'b3' or 'ivrt'.")
+        print("Invalid input. Please enter 'ivrt', 'b3', or 'rrc'.")
 else:
-    print("Please provide an input argument ('b3' or 'ivrt').")
+    print("Please provide an input argument ('ivrt', 'b3', or 'rrc').")
